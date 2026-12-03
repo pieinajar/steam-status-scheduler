@@ -60,6 +60,7 @@ pub fn run_ui(paths: &AppPaths, daemon_pid: Option<u32>) -> Result<(), Box<dyn s
     );
 
     let options = eframe::NativeOptions {
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 580.0])
             .with_min_inner_size([800.0, 480.0])
