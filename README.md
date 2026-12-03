@@ -37,7 +37,7 @@
 - **Zero gaming overhead** — Single portable `.exe` with a dual-process architecture:
   - **Tray daemon (default):** Idle Win32 message loop using **~2 MB private RAM**, **0% CPU**, and **0% GPU**.
   - **Settings UI (`--ui`):** Spawned on demand from the tray and exits completely when closed, releasing all UI/GPU memory immediately.
-- **Visual 7×24h schedule editor** — Live color-coded weekly preview, weekday/weekend presets, interactive time picker, conflict highlighting, pause controls, and Registry-backed **Start with Windows** toggle.
+- **Visual 7x24h schedule editor** — Live color-coded weekly preview, weekday/weekend presets, interactive time picker, conflict highlighting, **Skip Next** / pause controls, live `config.toml` reload, and Registry-backed **Start with Windows** toggle.
 - **100% local, zero credentials** — Dispatches Steam's built-in `steam://friends/status/...` URIs locally. Never touches your account, tokens, or network traffic.
 
 ---
@@ -67,7 +67,7 @@
 - Visual Studio Build Tools (*Desktop development with C++* workload)
 
 ```powershell
-git clone [https://github.com/pieinajar/steam-status-scheduler.git](https://github.com/pieinajar/steam-status-scheduler.git)
+git clone https://github.com/pieinajar/steam-status-scheduler.git
 cd steam-status-scheduler
 cargo build --release
 ```
@@ -83,7 +83,7 @@ The standalone executable will be generated at `target\release\steam-status-sche
 | Action | Behavior |
 | :--- | :--- |
 | **Double-click (Left)** | Open or focus the Settings window |
-| **Right-click** | Open context menu (*Force Sync*, *Pause*, *Start with Windows*, *Exit*) |
+| **Right-click** | Open context menu (*Force Sync*, *Skip Next*, *Pause*, *Start with Windows*, *Exit*) |
 | **Hover** | Show current status and next scheduled transition |
 
 The tray icon and window badge update automatically to reflect the live state:
@@ -96,7 +96,7 @@ The tray icon and window badge update automatically to reflect the live state:
 | 🔴 **Crimson** | `Offline` (scheduled or Steam not running) |
 | 🟣 **Violet Ring** | `Manual` (no active rule — full manual control) |
 | ⏸️ **Violet Pause** | Scheduler paused (`1h`, `2h`, or indefinitely) or active transition skipped |
-| ❗ **Red Alert** | Configuration error (check `app.log`) |
+| ❗ **Red Alert** | Configuration error (recovery screen in Settings, details in `app.log`) |
 
 ---
 
@@ -106,8 +106,8 @@ All files live in standard Windows user directories (accessible directly via **A
 
 | File | Location | Purpose |
 | :--- | :--- | :--- |
-| `config.toml` | `%APPDATA%\steam-status-scheduler\` | Weekly rules and polling settings (hot-reloaded on save) |
-| `state.json` | `%LOCALAPPDATA%\steam-status-scheduler\` | Applied session tracking and active pause state |
+| `config.toml` | `%APPDATA%\steam-status-scheduler\` | Weekly rules and polling settings (hot-reloaded live in daemon and UI; broken files can be repaired or reset with a `config.toml.bak` backup in Settings) |
+| `state.json` | `%LOCALAPPDATA%\steam-status-scheduler\` | Applied session tracking, pause state, and queued skipped transition |
 | `app.log` | `%LOCALAPPDATA%\steam-status-scheduler\` | Rotating diagnostics log (`512 KB` cap) |
 
 <details>
@@ -141,7 +141,7 @@ days = ["mon", "tue", "wed", "thu", "fri"]
 
 1. Enabled rules are compiled onto a cyclic weekly timeline (`Mon 00:00` → `Sun 23:59`).
 2. On every poll tick, config change, or system wake-up, the engine resolves the most recent transition at or before local wall-clock time using pure calendar arithmetic (immune to DST 23h/25h shifts).
-3. Once `steam.exe` and `steamwebhelper.exe` are running past `steam_ready_delay_secs`, the reconciler checks whether `(steam_pid, occurrence_key, status)` has already been applied.
+3. Once `steam.exe` and `steamwebhelper.exe` are running past `steam_ready_delay_secs`, the reconciler checks whether `(steam_pid, occurrence_key, status)` has already been applied or skipped.
 4. If not, it dispatches the corresponding `steam://friends/status/...` URI once and records the result. Setting a rule to **`Manual`** hands control back to you until the next non-manual transition.
 
 ---
