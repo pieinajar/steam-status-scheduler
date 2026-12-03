@@ -20,9 +20,9 @@ use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const MENU_OPEN_SETTINGS: &str = "open_settings";
 const MENU_FORCE_SYNC: &str = "force_sync";
+const MENU_SKIP_NEXT: &str = "skip_next";
 const MENU_PAUSE_1H: &str = "pause_1h";
 const MENU_PAUSE_2H: &str = "pause_2h";
-const MENU_PAUSE_NEXT: &str = "pause_next";
 const MENU_PAUSE_INDEF: &str = "pause_indef";
 const MENU_PAUSE_RESUME: &str = "pause_resume";
 const MENU_AUTOSTART: &str = "autostart";
@@ -76,22 +76,40 @@ struct Daemon {
     steam_running: bool,
     tray_icon: TrayIcon,
     status_item: MenuItem,
+    skip_next_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     last_badge: Option<TrayBadge>,
     last_tooltip: String,
     last_status_text: String,
+    last_skip_item_text: String,
+    last_skip_item_enabled: bool,
     last_skip_reason: Option<SkipReason>,
     should_exit: bool,
 }
 
 pub fn run_daemon(paths: AppPaths) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, created) = paths.load_or_create_config()?;
-    if created {
-        log_info(&format!(
-            "Created initial sample config at {}",
-            paths.config_file().display()
-        ));
-    }
+    let (config, schedule, config_error, created) = match paths.load_or_create_config() {
+        Ok((cfg, created)) => {
+            if created {
+                log_info(&format!(
+                    "Created initial sample config at {}",
+                    paths.config_file().display()
+                ));
+            }
+            let (schedule, config_error) = compile_config(&cfg);
+            if let Some(ref err) = config_error {
+                log_info(&format!("Initial config.toml has validation errors: {err}"));
+            }
+            (cfg, schedule, config_error, created)
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            log_info(&format!(
+                "Failed to load config.toml on startup (entering error state): {err_msg}"
+            ));
+            (Config::default(), None, Some(err_msg), false)
+        }
+    };
 
     let state = paths.load_state().unwrap_or_else(|err| {
         log_info(&format!(
@@ -147,16 +165,12 @@ pub fn run_daemon(paths: AppPaths) -> Result<(), Box<dyn std::error::Error>> {
     let status_item = MenuItem::new("Initializing...", false, None);
     let open_settings = MenuItem::with_id(MENU_OPEN_SETTINGS, "Open Settings...", true, None);
     let force_sync = MenuItem::with_id(MENU_FORCE_SYNC, "Force Sync Now", true, None);
+    let skip_next_item =
+        CheckMenuItem::with_id(MENU_SKIP_NEXT, "Skip Next Transition", false, false, None);
 
     let pause_submenu = Submenu::new("Pause", true);
     pause_submenu.append(&MenuItem::with_id(MENU_PAUSE_1H, "For 1 hour", true, None))?;
     pause_submenu.append(&MenuItem::with_id(MENU_PAUSE_2H, "For 2 hours", true, None))?;
-    pause_submenu.append(&MenuItem::with_id(
-        MENU_PAUSE_NEXT,
-        "Until next transition",
-        true,
-        None,
-    ))?;
     pause_submenu.append(&MenuItem::with_id(
         MENU_PAUSE_INDEF,
         "Indefinitely",
@@ -182,6 +196,7 @@ pub fn run_daemon(paths: AppPaths) -> Result<(), Box<dyn std::error::Error>> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&open_settings)?;
     menu.append(&force_sync)?;
+    menu.append(&skip_next_item)?;
     menu.append(&pause_submenu)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&autostart_item)?;
@@ -210,7 +225,6 @@ pub fn run_daemon(paths: AppPaths) -> Result<(), Box<dyn std::error::Error>> {
             DaemonSignal::StateChanged
         });
 
-    let (schedule, config_error) = compile_config(&config);
     let poll_interval = if config_error.is_none() {
         config.settings.poll_interval_secs
     } else {
@@ -227,10 +241,13 @@ pub fn run_daemon(paths: AppPaths) -> Result<(), Box<dyn std::error::Error>> {
         steam_running: false,
         tray_icon,
         status_item,
+        skip_next_item,
         autostart_item,
         last_badge: None,
         last_tooltip: String::new(),
         last_status_text: String::new(),
+        last_skip_item_text: "Skip Next Transition".to_string(),
+        last_skip_item_enabled: false,
         last_skip_reason: None,
         should_exit: false,
     };
@@ -293,23 +310,14 @@ impl Daemon {
                 log_info("Manual 'Force Sync Now' requested.");
                 self.reconcile_now(true, "force");
             }
+            MENU_SKIP_NEXT => {
+                self.toggle_skip_next(now);
+            }
             MENU_PAUSE_1H => {
                 self.set_pause(Some(now + Duration::hours(1)), false);
             }
             MENU_PAUSE_2H => {
                 self.set_pause(Some(now + Duration::hours(2)), false);
-            }
-            MENU_PAUSE_NEXT => {
-                let next_time = self
-                    .schedule
-                    .as_ref()
-                    .and_then(|s| s.resolve_next(now))
-                    .map(|n| n.occurrence);
-                if let Some(until) = next_time {
-                    self.set_pause(Some(until), false);
-                } else {
-                    log_info("Cannot pause until next transition: no upcoming rules.");
-                }
             }
             MENU_PAUSE_INDEF => {
                 self.set_pause(None, true);
@@ -376,6 +384,62 @@ impl Daemon {
         self.refresh_tray_visuals(Local::now().naive_local());
     }
 
+    fn toggle_skip_next(&mut self, now: NaiveDateTime) {
+        let desired = self.skip_next_item.is_checked();
+        if !desired {
+            self.state.clear_skip();
+            self.persist_state();
+            self.last_skip_reason = None;
+            log_info("Cancelled skipped transition.");
+            self.reconcile_now(false, "cancel_skip");
+            return;
+        }
+
+        let Some(ref schedule) = self.schedule else {
+            log_info("Cannot skip next transition: no valid schedule.");
+            self.refresh_tray_visuals(now);
+            return;
+        };
+
+        if let Some(n) = schedule.resolve_next_actionable(now) {
+            log_info(&format!(
+                "Queued skip for next transition: {} ({} {}, key {}).",
+                n.status,
+                n.transition.day,
+                n.transition.format_hh_mm(),
+                n.occurrence_key
+            ));
+            self.state.skipped_occurrence = Some(n.occurrence_key);
+            self.persist_state();
+            self.last_skip_reason = None;
+            self.steam_running = detect_steam().is_some();
+        } else {
+            log_info("Cannot skip next transition: no upcoming actionable rules.");
+        }
+
+        self.refresh_tray_visuals(now);
+    }
+
+    fn prune_invalid_skip(&mut self, now: NaiveDateTime) {
+        let Some(ref skipped) = self.state.skipped_occurrence else {
+            return;
+        };
+        let Some(ref schedule) = self.schedule else {
+            return;
+        };
+        let matches_active = schedule
+            .resolve_active(now)
+            .is_some_and(|a| a.status != Status::Manual && a.occurrence_key == *skipped);
+        let matches_next = schedule
+            .resolve_next_actionable(now)
+            .is_some_and(|n| n.occurrence_key == *skipped);
+        if !matches_active && !matches_next {
+            self.state.clear_skip();
+            self.persist_state();
+            log_info("Cleared skipped transition after schedule change.");
+        }
+    }
+
     fn reload_config(&mut self, window: &HiddenMessageWindow) {
         // Brief retry in case an external editor is mid-save.
         let loaded = match self.paths.load_config() {
@@ -398,6 +462,7 @@ impl Daemon {
                 if new_cfg == self.config && self.config_error.is_none() {
                     return;
                 }
+                let had_error = self.config_error.is_some();
                 let (schedule, config_error) = compile_config(&new_cfg);
                 if let Some(ref err) = config_error {
                     log_info(&format!(
@@ -408,8 +473,9 @@ impl Daemon {
                         "Hot-reloaded config.toml ({} weekly transitions).",
                         schedule.as_ref().map_or(0, |s| s.transitions().len())
                     ));
-                    if new_cfg.settings.poll_interval_secs
-                        != self.config.settings.poll_interval_secs
+                    if had_error
+                        || new_cfg.settings.poll_interval_secs
+                            != self.config.settings.poll_interval_secs
                     {
                         window.set_poll_interval_secs(new_cfg.settings.poll_interval_secs);
                     }
@@ -419,6 +485,7 @@ impl Daemon {
                 self.schedule = schedule;
                 self.config_error = config_error;
                 self.last_skip_reason = None;
+                self.prune_invalid_skip(Local::now().naive_local());
                 self.reconcile_now(false, "config_reload");
             }
             Err(err) => {
@@ -474,6 +541,23 @@ impl Daemon {
             log_info("Scheduled pause expired; resuming reconciliation.");
         }
 
+        // Automatically clear a skipped transition once a newer transition becomes active.
+        if let Some(ref schedule) = self.schedule {
+            if let Some(active) = schedule.resolve_active(now) {
+                if self
+                    .state
+                    .skipped_occurrence
+                    .as_deref()
+                    .is_some_and(|skipped| skipped < active.occurrence_key.as_str())
+                {
+                    self.state.clear_skip();
+                    self.persist_state();
+                    self.last_skip_reason = None;
+                    log_info("Cleared expired skipped transition.");
+                }
+            }
+        }
+
         let steam = detect_steam();
         self.steam_running = steam.is_some();
 
@@ -499,6 +583,9 @@ impl Daemon {
                     ));
                     match dispatch_steam_uri(uri) {
                         Ok(()) => {
+                            if self.state.is_occurrence_skipped(&occurrence_key) {
+                                self.state.clear_skip();
+                            }
                             self.state.record_applied(steam_pid, occurrence_key, status);
                             self.persist_state();
                             self.last_skip_reason = Some(SkipReason::AlreadyApplied);
@@ -534,13 +621,51 @@ impl Daemon {
             now,
         );
 
-        let next_menu_part = self
+        let active = self.schedule.as_ref().and_then(|s| s.resolve_active(now));
+        let active_skipped = active.as_ref().is_some_and(|a| {
+            a.status != Status::Manual && self.state.is_occurrence_skipped(&a.occurrence_key)
+        });
+
+        let next = self.schedule.as_ref().and_then(|s| s.resolve_next(now));
+        let next_actionable = self
             .schedule
             .as_ref()
-            .and_then(|s| s.resolve_next(now))
-            .map(|n| {
+            .and_then(|s| s.resolve_next_actionable(now));
+        let next_actionable_skipped = next_actionable
+            .as_ref()
+            .is_some_and(|n| self.state.is_occurrence_skipped(&n.occurrence_key));
+
+        let (skip_item_text, skip_item_enabled, skip_item_checked) = if self.config_error.is_some()
+        {
+            ("Skip Next Transition".to_string(), false, false)
+        } else if active_skipped {
+            let status_label = active.as_ref().map_or("active", |a| a.status.label());
+            (format!("Skip Current ({status_label})"), true, true)
+        } else if let Some(ref n) = next_actionable {
+            (
                 format!(
-                    " (Next: {} {} {})",
+                    "Skip Next ({} {} {})",
+                    n.status,
+                    n.transition.day,
+                    n.transition.format_hh_mm()
+                ),
+                true,
+                next_actionable_skipped,
+            )
+        } else {
+            ("Skip Next Transition".to_string(), false, false)
+        };
+
+        let next_menu_part = next
+            .as_ref()
+            .map(|n| {
+                let tag = if self.state.is_occurrence_skipped(&n.occurrence_key) {
+                    ", skipping"
+                } else {
+                    ""
+                };
+                format!(
+                    " (Next: {} {} {}{tag})",
                     n.status,
                     n.transition.day,
                     n.transition.format_hh_mm()
@@ -548,13 +673,16 @@ impl Daemon {
             })
             .unwrap_or_default();
 
-        let next_tip_line = self
-            .schedule
+        let next_tip_line = next
             .as_ref()
-            .and_then(|s| s.resolve_next(now))
             .map(|n| {
+                let prefix = if self.state.is_occurrence_skipped(&n.occurrence_key) {
+                    "Skip"
+                } else {
+                    "Next"
+                };
                 format!(
-                    "\nNext: {} ({} {})",
+                    "\n{prefix}: {} ({} {})",
                     n.status,
                     n.transition.day,
                     n.transition.format_hh_mm()
@@ -564,8 +692,8 @@ impl Daemon {
 
         let (status_text, tooltip) = if self.config_error.is_some() {
             (
-                "Config error (check app.log)".to_string(),
-                "Steam Scheduler: Config error\nCheck app.log".to_string(),
+                "Config error (open Settings to fix)".to_string(),
+                "Steam Scheduler: Config error\nOpen Settings to fix".to_string(),
             )
         } else if !self.steam_running {
             let menu_detail = if self.state.is_paused(now) {
@@ -573,14 +701,14 @@ impl Daemon {
             } else {
                 "Steam not running"
             };
-            let tip_detail = if self.state.is_paused(now) {
-                "paused"
+            let tip_status = if self.state.is_paused(now) {
+                "Steam off (paused)"
             } else {
                 "Steam off"
             };
             (
                 format!("Current status: Offline ({menu_detail}){next_menu_part}"),
-                format!("Steam Scheduler: Offline ({tip_detail}){next_tip_line}"),
+                format!("Steam Scheduler: {tip_status}{next_tip_line}"),
             )
         } else if self.state.is_paused(now) {
             let pause_desc = if self.state.paused_indefinitely {
@@ -599,11 +727,14 @@ impl Daemon {
                 format!("Current status: {pause_desc}"),
                 format!("Steam Scheduler: {tip_pause}{next_tip_line}"),
             )
-        } else if let Some(ref schedule) = self.schedule {
-            let active_label = schedule
-                .resolve_active(now)
-                .map_or("No rules", |a| a.status.label());
-
+        } else if active_skipped {
+            let active_label = active.as_ref().map_or("transition", |a| a.status.label());
+            (
+                format!("Current status: Skipped ({active_label}){next_menu_part}"),
+                format!("Steam Scheduler: Skipped{next_tip_line}"),
+            )
+        } else if let Some(ref a) = active {
+            let active_label = a.status.label();
             (
                 format!("Current status: {active_label}{next_menu_part}"),
                 format!("Steam Scheduler: {active_label}{next_tip_line}"),
@@ -630,6 +761,20 @@ impl Daemon {
         if self.last_status_text != status_text {
             self.status_item.set_text(&status_text);
             self.last_status_text = status_text;
+        }
+
+        if self.last_skip_item_text != skip_item_text {
+            self.skip_next_item.set_text(&skip_item_text);
+            self.last_skip_item_text = skip_item_text;
+        }
+
+        if self.last_skip_item_enabled != skip_item_enabled {
+            self.skip_next_item.set_enabled(skip_item_enabled);
+            self.last_skip_item_enabled = skip_item_enabled;
+        }
+
+        if self.skip_next_item.is_checked() != skip_item_checked {
+            self.skip_next_item.set_checked(skip_item_checked);
         }
     }
 
@@ -733,6 +878,12 @@ pub fn resolve_live_badge(
         return TrayBadge::Paused;
     }
     match schedule.and_then(|s| s.resolve_active(now)) {
+        Some(active)
+            if active.status != Status::Manual
+                && state.is_occurrence_skipped(&active.occurrence_key) =>
+        {
+            TrayBadge::Paused
+        }
         Some(active) => badge_for_status(active.status),
         None => TrayBadge::Manual,
     }

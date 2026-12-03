@@ -389,6 +389,18 @@ pub fn open_path_in_shell(path: &Path) -> io::Result<()> {
     shell_open(&target)
 }
 
+/// Opens a text/config file in its associated editor, falling back to Notepad if the extension
+/// (such as `.toml`) has no Windows file association.
+pub fn open_file_in_editor(path: &Path) -> io::Result<()> {
+    if open_path_in_shell(path).is_ok() {
+        return Ok(());
+    }
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()?;
+    Ok(())
+}
+
 fn shell_open(target: &str) -> io::Result<()> {
     let op = to_wide("open");
     let file = to_wide(target);

@@ -228,6 +228,8 @@ pub struct RuntimeState {
     pub paused_until: Option<NaiveDateTime>,
     #[serde(default)]
     pub paused_indefinitely: bool,
+    #[serde(default)]
+    pub skipped_occurrence: Option<String>,
 }
 
 impl RuntimeState {
@@ -236,6 +238,10 @@ impl RuntimeState {
             return true;
         }
         self.paused_until.is_some_and(|until| now < until)
+    }
+
+    pub fn is_occurrence_skipped(&self, occurrence_key: &str) -> bool {
+        self.skipped_occurrence.as_deref() == Some(occurrence_key)
     }
 
     pub fn record_applied(&mut self, steam_pid: u32, occurrence_key: String, status: Status) {
@@ -247,6 +253,10 @@ impl RuntimeState {
     pub fn clear_pause(&mut self) {
         self.paused_until = None;
         self.paused_indefinitely = false;
+    }
+
+    pub fn clear_skip(&mut self) {
+        self.skipped_occurrence = None;
     }
 }
 

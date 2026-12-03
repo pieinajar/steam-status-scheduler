@@ -78,6 +78,7 @@ pub struct ActiveTransition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextTransition {
     pub occurrence: NaiveDateTime,
+    pub occurrence_key: String,
     pub status: Status,
     pub transition: WeeklyTransition,
 }
@@ -92,6 +93,7 @@ pub struct TimelineSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     Paused,
+    TransitionSkipped,
     NoActiveRule,
     ManualStatus,
     SteamNotRunning,
@@ -166,6 +168,19 @@ impl CompiledSchedule {
 
     /// Resolves the next upcoming transition strictly after `now` (at minute granularity).
     pub fn resolve_next(&self, now: NaiveDateTime) -> Option<NextTransition> {
+        self.resolve_next_matching(now, |_| true)
+    }
+
+    /// Resolves the next upcoming non-`Manual` transition strictly after `now` (at minute
+    /// granularity). Returns `None` if no enabled actionable rules exist.
+    pub fn resolve_next_actionable(&self, now: NaiveDateTime) -> Option<NextTransition> {
+        self.resolve_next_matching(now, |t| t.status != Status::Manual)
+    }
+
+    fn resolve_next_matching<F>(&self, now: NaiveDateTime, predicate: F) -> Option<NextTransition>
+    where
+        F: Fn(WeeklyTransition) -> bool,
+    {
         if self.transitions.is_empty() {
             return None;
         }
@@ -174,15 +189,15 @@ impl CompiledSchedule {
         let now_min_of_day = (now.hour() * 60 + now.minute()) as u16;
         let now_week_min = (now_day.index() as u16) * MINUTES_PER_DAY + now_min_of_day;
 
-        let idx = self
+        let start_idx = self
             .transitions
             .partition_point(|t| t.week_minute() <= now_week_min);
 
-        let transition = if idx < self.transitions.len() {
-            self.transitions[idx]
-        } else {
-            self.transitions[0]
-        };
+        let transition = self.transitions[start_idx..]
+            .iter()
+            .chain(self.transitions[..start_idx].iter())
+            .copied()
+            .find(|&t| predicate(t))?;
 
         let mut days_ahead =
             (transition.day.index() as i32 - now_day.index() as i32).rem_euclid(7) as u64;
@@ -195,9 +210,11 @@ impl CompiledSchedule {
             .checked_add_days(Days::new(days_ahead))
             .expect("valid calendar date addition");
         let occurrence = NaiveDateTime::new(occurrence_date, transition.naive_time());
+        let occurrence_key = format_occurrence_key(occurrence);
 
         Some(NextTransition {
             occurrence,
+            occurrence_key,
             status: transition.status,
             transition,
         })
@@ -333,7 +350,7 @@ pub fn validate_and_compile(config: &Config) -> Result<CompiledSchedule, Vec<Val
 }
 
 /// Evaluates whether the daemon should dispatch a Steam status URI on this tick.
-/// When `force` is `true`, both pause state and saved-state deduplication are bypassed.
+/// When `force` is `true`, pause state, skipped transitions, and saved-state deduplication are bypassed.
 pub fn reconcile(
     now: NaiveDateTime,
     schedule: &CompiledSchedule,
@@ -353,6 +370,10 @@ pub fn reconcile(
     let Some(uri) = active.status.steam_uri() else {
         return ReconcileDecision::Skip(SkipReason::ManualStatus);
     };
+
+    if !force && state.is_occurrence_skipped(&active.occurrence_key) {
+        return ReconcileDecision::Skip(SkipReason::TransitionSkipped);
+    }
 
     let Some(steam) = steam else {
         return ReconcileDecision::Skip(SkipReason::SteamNotRunning);
@@ -593,6 +614,7 @@ mod tests {
         // Next from Monday 2026-12-07 03:00 -> next Monday 2026-12-14 03:00
         let next = schedule.resolve_next(dt(2026, 12, 7, 3, 0)).unwrap();
         assert_eq!(next.occurrence, dt(2026, 12, 14, 3, 0));
+        assert_eq!(next.occurrence_key, "2026-12-14T03:00");
     }
 
     #[test]
@@ -617,11 +639,44 @@ mod tests {
         let next = schedule.resolve_next(dt(2026, 12, 4, 17, 0)).unwrap();
         assert_eq!(next.status, Status::Invisible);
         assert_eq!(next.occurrence, dt(2026, 12, 7, 3, 0));
+        assert_eq!(next.occurrence_key, "2026-12-07T03:00");
 
         // Thursday 2026-12-03 11:00 -> Next is Thursday 2026-12-03 17:00 Online
         let next = schedule.resolve_next(dt(2026, 12, 3, 11, 0)).unwrap();
         assert_eq!(next.status, Status::Online);
         assert_eq!(next.occurrence, dt(2026, 12, 3, 17, 0));
+        assert_eq!(next.occurrence_key, "2026-12-03T17:00");
+    }
+
+    #[test]
+    fn resolve_next_actionable_ignores_manual_rules() {
+        let cfg = Config {
+            rules: vec![
+                Rule {
+                    enabled: true,
+                    at: "08:30".to_string(),
+                    status: Status::Manual,
+                    days: vec![Weekday::Sat],
+                },
+                Rule {
+                    enabled: true,
+                    at: "08:30".to_string(),
+                    status: Status::Online,
+                    days: vec![Weekday::Mon],
+                },
+            ],
+            ..Config::default()
+        };
+        let schedule = validate_and_compile(&cfg).unwrap();
+
+        let next_any = schedule.resolve_next(dt(2026, 12, 4, 18, 0)).unwrap();
+        assert_eq!(next_any.status, Status::Manual);
+
+        let next_actionable = schedule
+            .resolve_next_actionable(dt(2026, 12, 4, 18, 0))
+            .unwrap();
+        assert_eq!(next_actionable.status, Status::Online);
+        assert_eq!(next_actionable.occurrence_key, "2026-12-07T08:30");
     }
 
     #[test]
@@ -876,6 +931,78 @@ mod tests {
                 false
             ),
             ReconcileDecision::Skip(SkipReason::ManualStatus)
+        );
+    }
+
+    #[test]
+    fn reconciler_skips_queued_transition_until_next_occurrence_or_force() {
+        let cfg = workday_schedule_config();
+        let schedule = validate_and_compile(&cfg).unwrap();
+        let ready_steam = Some(SteamInfo {
+            pid: 1001,
+            webhelper_uptime_secs: Some(60),
+        });
+
+        // At Thu 16:45, queue skip for Thu 17:00 Online.
+        let next = schedule
+            .resolve_next_actionable(dt(2026, 12, 3, 16, 45))
+            .unwrap();
+        assert_eq!(next.occurrence_key, "2026-12-03T17:00");
+
+        let state = RuntimeState {
+            skipped_occurrence: Some(next.occurrence_key),
+            ..RuntimeState::default()
+        };
+
+        // At Thu 17:05 (even with a new Steam PID), Thu 17:00 stays skipped.
+        let restarted_steam = Some(SteamInfo {
+            pid: 2002,
+            webhelper_uptime_secs: Some(60),
+        });
+        assert_eq!(
+            reconcile(
+                dt(2026, 12, 3, 17, 5),
+                &schedule,
+                &cfg.settings,
+                &state,
+                restarted_steam,
+                false,
+            ),
+            ReconcileDecision::Skip(SkipReason::TransitionSkipped)
+        );
+
+        // Force sync still overrides a skipped transition.
+        assert!(matches!(
+            reconcile(
+                dt(2026, 12, 3, 17, 5),
+                &schedule,
+                &cfg.settings,
+                &state,
+                restarted_steam,
+                true,
+            ),
+            ReconcileDecision::Apply {
+                status: Status::Online,
+                ..
+            }
+        ));
+
+        // Next transition (Fri 03:00 Invisible) applies normally.
+        assert_eq!(
+            reconcile(
+                dt(2026, 12, 4, 3, 5),
+                &schedule,
+                &cfg.settings,
+                &state,
+                ready_steam,
+                false,
+            ),
+            ReconcileDecision::Apply {
+                steam_pid: 1001,
+                occurrence_key: "2026-12-04T03:00".to_string(),
+                status: Status::Invisible,
+                uri: "steam://friends/status/invisible",
+            }
         );
     }
 }

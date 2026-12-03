@@ -10,9 +10,9 @@ use crate::model::{
     MAX_STEAM_READY_DELAY_SECS, MIN_POLL_INTERVAL_SECS,
 };
 use crate::platform::{
-    detect_steam, dispatch_steam_uri, is_autostart_enabled, open_path_in_shell,
-    set_autostart_enabled, set_window_taskbar_icon, wait_for_process_exit, TaskbarIconGuard,
-    UI_WINDOW_TITLE,
+    detect_steam, dispatch_steam_uri, is_autostart_enabled, open_file_in_editor,
+    open_path_in_shell, set_autostart_enabled, set_window_taskbar_icon, wait_for_process_exit,
+    TaskbarIconGuard, UI_WINDOW_TITLE,
 };
 use crate::storage::AppPaths;
 use crate::tray::{render_badge_rgba, resolve_live_badge, TrayBadge};
@@ -33,16 +33,27 @@ const DAY_PILL_LABELS: [(Weekday, &str); 7] = [
 ];
 
 pub fn run_ui(paths: &AppPaths, daemon_pid: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, _) = paths.load_or_create_config()?;
+    let (config, config_load_error) = match paths.load_or_create_config() {
+        Ok((cfg, _)) => (cfg, None),
+        Err(err) => {
+            let err_msg = err.to_string();
+            log_info(&format!("UI opened in config recovery mode: {err_msg}"));
+            (Config::default(), Some(err_msg))
+        }
+    };
     let autostart = is_autostart_enabled();
 
     let runtime_state = paths.load_state().unwrap_or_default();
     let steam_running = detect_steam().is_some();
     let now = Local::now().naive_local();
-    let initial_compiled = validate_and_compile(&config).ok();
+    let initial_compiled = if config_load_error.is_none() {
+        validate_and_compile(&config).ok()
+    } else {
+        None
+    };
     let initial_badge = resolve_live_badge(
         initial_compiled.as_ref(),
-        initial_compiled.is_none(),
+        config_load_error.is_some() || initial_compiled.is_none(),
         &runtime_state,
         steam_running,
         now,
@@ -79,6 +90,7 @@ pub fn run_ui(paths: &AppPaths, daemon_pid: Option<u32>) -> Result<(), Box<dyn s
             Ok(Box::new(SettingsApp::new(
                 paths_owned,
                 config,
+                config_load_error,
                 autostart,
                 runtime_state,
                 steam_running,
@@ -93,6 +105,9 @@ pub fn run_ui(paths: &AppPaths, daemon_pid: Option<u32>) -> Result<(), Box<dyn s
 struct SettingsApp {
     paths: AppPaths,
     config: Config,
+    config_load_error: Option<String>,
+    config_stamp: Option<(SystemTime, u64)>,
+    external_config_changed: bool,
     saved_snapshot: Config,
     autostart: bool,
     saved_autostart: bool,
@@ -103,7 +118,8 @@ struct SettingsApp {
     validation_errors: Vec<ValidationError>,
     runtime_state: RuntimeState,
     steam_running: bool,
-    state_mtime: Option<SystemTime>,
+    state_stamp: Option<(SystemTime, u64)>,
+    last_file_poll: Instant,
     last_live_poll: Instant,
     current_window_badge: TrayBadge,
     feedback: Option<(String, bool)>, // (message, is_error)
@@ -114,19 +130,28 @@ impl SettingsApp {
     fn new(
         paths: AppPaths,
         config: Config,
+        config_load_error: Option<String>,
         autostart: bool,
         runtime_state: RuntimeState,
         steam_running: bool,
         initial_badge: TrayBadge,
     ) -> Self {
         let saved_snapshot = config.clone();
-        let saved_schedule = validate_and_compile(&saved_snapshot).ok();
-        let saved_has_error = saved_schedule.is_none();
-        let state_mtime = read_mtime(&paths.state_file());
+        let saved_schedule = if config_load_error.is_none() {
+            validate_and_compile(&saved_snapshot).ok()
+        } else {
+            None
+        };
+        let saved_has_error = config_load_error.is_some() || saved_schedule.is_none();
+        let config_stamp = read_file_stamp(&paths.config_file());
+        let state_stamp = read_file_stamp(&paths.state_file());
 
         let mut app = Self {
             paths,
             config,
+            config_load_error,
+            config_stamp,
+            external_config_changed: false,
             saved_snapshot,
             autostart,
             saved_autostart: autostart,
@@ -137,13 +162,16 @@ impl SettingsApp {
             validation_errors: Vec::new(),
             runtime_state,
             steam_running,
-            state_mtime,
+            state_stamp,
+            last_file_poll: Instant::now(),
             last_live_poll: Instant::now(),
             current_window_badge: initial_badge,
             feedback: None,
             taskbar_icon: None,
         };
-        app.recompute();
+        if app.config_load_error.is_none() {
+            app.recompute();
+        }
         app
     }
 
@@ -166,19 +194,28 @@ impl SettingsApp {
     }
 
     fn poll_live_status(&mut self) {
+        if self.last_file_poll.elapsed() >= Duration::from_millis(500) {
+            self.last_file_poll = Instant::now();
+
+            let cfg_stamp = read_file_stamp(&self.paths.config_file());
+            if cfg_stamp != self.config_stamp {
+                self.handle_external_config_change();
+            }
+
+            let state_stamp = read_file_stamp(&self.paths.state_file());
+            if state_stamp != self.state_stamp {
+                if let Ok(loaded) = self.paths.load_state() {
+                    self.runtime_state = loaded;
+                    self.state_stamp = state_stamp;
+                }
+            }
+        }
+
         if self.last_live_poll.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_live_poll = Instant::now();
         self.steam_running = detect_steam().is_some();
-
-        let mtime = read_mtime(&self.paths.state_file());
-        if mtime != self.state_mtime {
-            if let Ok(loaded) = self.paths.load_state() {
-                self.runtime_state = loaded;
-                self.state_mtime = mtime;
-            }
-        }
 
         // Reflect external Registry toggle (e.g. from tray menu) if user has not edited it here.
         if self.autostart == self.saved_autostart {
@@ -186,6 +223,133 @@ impl SettingsApp {
             if live_autostart != self.saved_autostart {
                 self.autostart = live_autostart;
                 self.saved_autostart = live_autostart;
+            }
+        }
+    }
+
+    fn handle_external_config_change(&mut self) {
+        self.config_stamp = read_file_stamp(&self.paths.config_file());
+        let has_unsaved_config_edits =
+            self.config_load_error.is_none() && self.config != self.saved_snapshot;
+
+        match load_config_with_retry(&self.paths) {
+            Ok(Some(loaded)) => {
+                if has_unsaved_config_edits {
+                    if loaded != self.saved_snapshot {
+                        self.saved_snapshot = loaded;
+                        self.saved_schedule = validate_and_compile(&self.saved_snapshot).ok();
+                        self.saved_has_error = self.saved_schedule.is_none();
+                        self.external_config_changed = true;
+                        log_info(
+                            "UI detected external config.toml edit while unsaved changes exist.",
+                        );
+                    }
+                    return;
+                }
+
+                let was_error = self.config_load_error.is_some();
+                if !was_error && loaded == self.saved_snapshot {
+                    return;
+                }
+
+                self.config_load_error = None;
+                self.external_config_changed = false;
+                self.config = loaded.clone();
+                self.saved_snapshot = loaded;
+                self.recompute();
+                self.saved_schedule = self.compiled.clone();
+                self.saved_has_error = self.saved_schedule.is_none();
+
+                if was_error {
+                    log_info("UI recovered from configuration error after reload.");
+                    self.feedback = Some(("Configuration loaded successfully.".to_string(), false));
+                } else {
+                    log_info("UI hot-reloaded config.toml from disk.");
+                    self.feedback = Some(("Reloaded config.toml from disk.".to_string(), false));
+                }
+            }
+            Ok(None) => {
+                // Config file was removed externally; keep current view until saved or reloaded.
+                if has_unsaved_config_edits {
+                    self.external_config_changed = true;
+                }
+            }
+            Err(err) => {
+                self.saved_schedule = None;
+                self.saved_has_error = true;
+                if has_unsaved_config_edits {
+                    self.external_config_changed = true;
+                    log_info(&format!(
+                        "UI detected invalid external config.toml while unsaved changes exist: {err}"
+                    ));
+                } else {
+                    log_info(&format!(
+                        "UI entered config recovery mode after external edit: {err}"
+                    ));
+                    self.config_load_error = Some(err);
+                    self.external_config_changed = false;
+                }
+            }
+        }
+    }
+
+    fn try_reload_config_from_disk(&mut self, user_triggered: bool) {
+        self.config_stamp = read_file_stamp(&self.paths.config_file());
+        match self.paths.load_or_create_config() {
+            Ok((loaded, _)) => {
+                let was_error = self.config_load_error.is_some();
+                self.config_load_error = None;
+                self.external_config_changed = false;
+                self.config = loaded.clone();
+                self.saved_snapshot = loaded;
+                self.recompute();
+                self.saved_schedule = self.compiled.clone();
+                self.saved_has_error = self.saved_schedule.is_none();
+                if was_error {
+                    log_info("UI recovered from configuration error after reload.");
+                    self.feedback = Some(("Configuration loaded successfully.".to_string(), false));
+                } else {
+                    log_info("UI reloaded config.toml from disk.");
+                    self.feedback = Some(("Reloaded config.toml from disk.".to_string(), false));
+                }
+            }
+            Err(err) => {
+                self.config_load_error = Some(err.to_string());
+                self.external_config_changed = false;
+                self.saved_schedule = None;
+                self.saved_has_error = true;
+                if user_triggered {
+                    self.feedback = Some((
+                        "Configuration file still contains errors.".to_string(),
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn reset_config_to_default(&mut self) {
+        match self.paths.reset_config_to_default() {
+            Ok((sample, backed_up)) => {
+                self.config_load_error = None;
+                self.external_config_changed = false;
+                self.config = sample.clone();
+                self.saved_snapshot = sample;
+                self.config_stamp = read_file_stamp(&self.paths.config_file());
+                self.recompute();
+                self.saved_schedule = self.compiled.clone();
+                self.saved_has_error = self.saved_schedule.is_none();
+                let msg = if backed_up {
+                    "Configuration reset (previous file backed up to config.toml.bak).".to_string()
+                } else {
+                    "Configuration reset to default rules.".to_string()
+                };
+                log_info(&format!("UI: {msg}"));
+                self.feedback = Some((msg, false));
+            }
+            Err(err) => {
+                log_info(&format!("UI failed to reset config.toml: {err}"));
+                self.feedback = Some((format!("Could not reset configuration: {err}"), true));
             }
         }
     }
@@ -217,12 +381,12 @@ impl SettingsApp {
     fn persist_runtime_state(&mut self) -> bool {
         match self.paths.save_state(&self.runtime_state) {
             Ok(()) => {
-                self.state_mtime = read_mtime(&self.paths.state_file());
+                self.state_stamp = read_file_stamp(&self.paths.state_file());
                 true
             }
             Err(err) => {
                 log_info(&format!("UI failed to save state.json: {err}"));
-                self.feedback = Some((format!("Could not update pause state: {err}"), true));
+                self.feedback = Some((format!("Could not update runtime state: {err}"), true));
                 false
             }
         }
@@ -249,6 +413,47 @@ impl SettingsApp {
         if self.persist_runtime_state() {
             log_info("UI: Scheduler resumed.");
             self.feedback = Some(("Scheduler resumed.".to_string(), false));
+        }
+    }
+
+    fn toggle_skip_next(&mut self, now: NaiveDateTime) {
+        let Some(ref schedule) = self.saved_schedule else {
+            self.feedback = Some(("Save a valid schedule first.".to_string(), true));
+            return;
+        };
+
+        let active_skipped = schedule.resolve_active(now).is_some_and(|a| {
+            a.status != Status::Manual
+                && self.runtime_state.is_occurrence_skipped(&a.occurrence_key)
+        });
+        let next = schedule.resolve_next_actionable(now);
+        let next_skipped = next
+            .as_ref()
+            .is_some_and(|n| self.runtime_state.is_occurrence_skipped(&n.occurrence_key));
+
+        if active_skipped || next_skipped {
+            self.runtime_state.clear_skip();
+            if self.persist_runtime_state() {
+                log_info("UI: Cancelled skipped transition.");
+                self.feedback = Some(("Cancelled skipped transition.".to_string(), false));
+            }
+        } else if let Some(n) = next {
+            let msg = format!(
+                "Will skip next transition: {} ({} {}).",
+                n.status,
+                n.transition.day,
+                n.transition.format_hh_mm()
+            );
+            self.runtime_state.skipped_occurrence = Some(n.occurrence_key);
+            if self.persist_runtime_state() {
+                log_info(&format!("UI: {msg}"));
+                self.feedback = Some((msg, false));
+            }
+        } else {
+            self.feedback = Some((
+                "No upcoming actionable transition to skip.".to_string(),
+                true,
+            ));
         }
     }
 
@@ -283,6 +488,9 @@ impl SettingsApp {
                 ));
                 match dispatch_steam_uri(uri) {
                     Ok(()) => {
+                        if self.runtime_state.is_occurrence_skipped(&occurrence_key) {
+                            self.runtime_state.clear_skip();
+                        }
                         self.runtime_state
                             .record_applied(steam_pid, occurrence_key, status);
                         self.persist_runtime_state();
@@ -316,9 +524,9 @@ impl SettingsApp {
                     } => {
                         format!("Steam is still starting up ({elapsed_secs}s / {required_secs}s).")
                     }
-                    SkipReason::Paused | SkipReason::AlreadyApplied => {
-                        "Nothing to sync.".to_string()
-                    }
+                    SkipReason::Paused
+                    | SkipReason::AlreadyApplied
+                    | SkipReason::TransitionSkipped => "Nothing to sync.".to_string(),
                 };
                 self.feedback = Some((msg, true));
             }
@@ -338,7 +546,7 @@ impl SettingsApp {
             return false;
         }
 
-        if self.config != self.saved_snapshot {
+        if self.config != self.saved_snapshot || self.external_config_changed {
             if let Err(err) = self.paths.save_config(&self.config) {
                 log_info(&format!("UI failed to save config.toml: {err}"));
                 self.feedback = Some((format!("Could not save settings: {err}"), true));
@@ -347,6 +555,25 @@ impl SettingsApp {
             self.saved_snapshot = self.config.clone();
             self.saved_schedule = self.compiled.clone();
             self.saved_has_error = self.saved_schedule.is_none();
+            self.config_stamp = read_file_stamp(&self.paths.config_file());
+            self.external_config_changed = false;
+
+            if let (Some(sched), Some(skipped)) = (
+                self.saved_schedule.as_ref(),
+                self.runtime_state.skipped_occurrence.as_ref(),
+            ) {
+                let now = Local::now().naive_local();
+                let valid = sched
+                    .resolve_active(now)
+                    .is_some_and(|a| a.status != Status::Manual && a.occurrence_key == *skipped)
+                    || sched
+                        .resolve_next_actionable(now)
+                        .is_some_and(|n| n.occurrence_key == *skipped);
+                if !valid {
+                    self.runtime_state.clear_skip();
+                    let _ = self.persist_runtime_state();
+                }
+            }
         }
 
         if self.autostart != self.saved_autostart || self.autostart != is_autostart_enabled() {
@@ -380,15 +607,30 @@ impl SettingsApp {
                     .as_ref()
                     .and_then(|s| s.resolve_next(now))
                 {
-                    ui.label(
-                        RichText::new(format!(
+                    let will_skip = self
+                        .runtime_state
+                        .is_occurrence_skipped(&next.occurrence_key);
+                    let next_text = if will_skip {
+                        format!(
+                            "Next: {} ({} {}, skipping)",
+                            next.status,
+                            next.transition.day,
+                            next.transition.format_hh_mm()
+                        )
+                    } else {
+                        format!(
                             "Next: {} ({} {})",
                             next.status,
                             next.transition.day,
                             next.transition.format_hh_mm()
-                        ))
-                        .weak(),
-                    );
+                        )
+                    };
+                    let rich = if will_skip {
+                        RichText::new(next_text).color(Color32::from_rgb(0xFB, 0xBF, 0x24))
+                    } else {
+                        RichText::new(next_text).weak()
+                    };
+                    ui.label(rich);
                     ui.label(RichText::new("•").weak());
                 }
 
@@ -437,6 +679,19 @@ impl SettingsApp {
                         .as_ref()
                         .and_then(|s| s.resolve_active(now))
                     {
+                        Some(active)
+                            if active.status != Status::Manual
+                                && self
+                                    .runtime_state
+                                    .is_occurrence_skipped(&active.occurrence_key) =>
+                        {
+                            ui.label(
+                                RichText::new(format!("Skipped ({})", active.status.label()))
+                                    .color(status_text_color(Status::Manual))
+                                    .strong(),
+                            );
+                            ui.label("Current status:");
+                        }
                         Some(active) => {
                             ui.label(
                                 RichText::new(active.status.label())
@@ -727,7 +982,7 @@ impl SettingsApp {
                         RichText::new(
                             "No rules yet. Click '+ Add Rule' to create your first schedule transition.",
                         )
-                        .weak(),
+                            .weak(),
                     );
                     ui.add_space(16.0);
                 });
@@ -839,14 +1094,19 @@ impl SettingsApp {
                                             for &status in &Status::ALL {
                                                 let label = RichText::new(status.label())
                                                     .color(status_text_color(status));
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut rule.status,
-                                                        status,
-                                                        label,
+                                                let resp = ui.selectable_value(
+                                                    &mut rule.status,
+                                                    status,
+                                                    label,
+                                                );
+                                                let resp = if status == Status::Manual {
+                                                    resp.on_hover_text(
+                                                        "Leave Steam status untouched until the next rule",
                                                     )
-                                                    .changed()
-                                                {
+                                                } else {
+                                                    resp
+                                                };
+                                                if resp.changed() {
                                                     changed = true;
                                                 }
                                             }
@@ -875,8 +1135,8 @@ impl SettingsApp {
                                         let btn = egui::Button::new(
                                             RichText::new(pill_text).color(text_color).strong(),
                                         )
-                                        .fill(fill)
-                                        .min_size(Vec2::new(24.0, 22.0));
+                                            .fill(fill)
+                                            .min_size(Vec2::new(24.0, 22.0));
 
                                         if ui.add(btn).on_hover_text(day.short_label()).clicked() {
                                             toggle_day(&mut rule.days, day);
@@ -920,7 +1180,7 @@ impl SettingsApp {
                                                 RichText::new("X")
                                                     .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
                                             )
-                                            .min_size(Vec2::new(24.0, 22.0));
+                                                .min_size(Vec2::new(24.0, 22.0));
                                             if ui
                                                 .add(del_btn)
                                                 .on_hover_text("Delete rule")
@@ -972,6 +1232,60 @@ impl SettingsApp {
                 self.force_sync_now();
             }
 
+            let active_skipped = self
+                .saved_schedule
+                .as_ref()
+                .and_then(|s| s.resolve_active(now))
+                .is_some_and(|a| {
+                    a.status != Status::Manual
+                        && self.runtime_state.is_occurrence_skipped(&a.occurrence_key)
+                });
+            let next_actionable = self
+                .saved_schedule
+                .as_ref()
+                .and_then(|s| s.resolve_next_actionable(now));
+            let next_skipped = next_actionable
+                .as_ref()
+                .is_some_and(|n| self.runtime_state.is_occurrence_skipped(&n.occurrence_key));
+
+            if active_skipped || next_skipped {
+                let hover = if active_skipped {
+                    "Cancel active skip and allow the current scheduled status to apply".to_string()
+                } else if let Some(ref n) = next_actionable {
+                    format!(
+                        "Currently skipping: {} ({} {}) — click to cancel",
+                        n.status,
+                        n.transition.day,
+                        n.transition.format_hh_mm()
+                    )
+                } else {
+                    "Cancel skipped transition".to_string()
+                };
+                let cancel_skip_btn = egui::Button::new(
+                    RichText::new("Cancel Skip").color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                );
+                if ui.add(cancel_skip_btn).on_hover_text(hover).clicked() {
+                    self.toggle_skip_next(now);
+                }
+            } else {
+                let hover = match next_actionable {
+                    Some(ref n) => format!(
+                        "Skip the next scheduled switch: {} ({} {})",
+                        n.status,
+                        n.transition.day,
+                        n.transition.format_hh_mm()
+                    ),
+                    None => "No upcoming actionable transition to skip".to_string(),
+                };
+                if ui
+                    .add_enabled(next_actionable.is_some(), egui::Button::new("Skip Next"))
+                    .on_hover_text(hover)
+                    .clicked()
+                {
+                    self.toggle_skip_next(now);
+                }
+            }
+
             if is_paused {
                 let resume_btn = egui::Button::new(
                     RichText::new("Resume").color(Color32::from_rgb(0x4A, 0xDE, 0x80)),
@@ -992,23 +1306,6 @@ impl SettingsApp {
                 }
                 if ui.button("For 2 hours").clicked() {
                     self.set_pause(Some(now + ChronoDuration::hours(2)), false);
-                    ui.close_menu();
-                }
-                let next_time = self
-                    .saved_schedule
-                    .as_ref()
-                    .and_then(|s| s.resolve_next(now))
-                    .map(|n| n.occurrence);
-                if ui
-                    .add_enabled(
-                        next_time.is_some(),
-                        egui::Button::new("Until next transition"),
-                    )
-                    .clicked()
-                {
-                    if let Some(until) = next_time {
-                        self.set_pause(Some(until), false);
-                    }
                     ui.close_menu();
                 }
                 if ui.button("Indefinitely").clicked() {
@@ -1054,8 +1351,8 @@ impl SettingsApp {
                             egui::DragValue::new(
                                 &mut self.config.settings.steam_ready_delay_secs,
                             )
-                            .range(0..=MAX_STEAM_READY_DELAY_SECS)
-                            .suffix(" s"),
+                                .range(0..=MAX_STEAM_READY_DELAY_SECS)
+                                .suffix(" s"),
                         )
                         .on_hover_text(
                             "Wait time after Steam finishes starting before applying a status (0–120s)",
@@ -1099,6 +1396,18 @@ impl SettingsApp {
         ui.horizontal(|ui| {
             if let Some(summary) = summarize_validation_errors(&self.validation_errors) {
                 ui.label(RichText::new(summary).color(Color32::from_rgb(0xF8, 0x71, 0x71)));
+            } else if self.external_config_changed {
+                ui.label(
+                    RichText::new("config.toml changed on disk")
+                        .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                );
+                if ui
+                    .small_button("Reload")
+                    .on_hover_text("Discard unsaved GUI edits and load config.toml from disk")
+                    .clicked()
+                {
+                    self.try_reload_config_from_disk(true);
+                }
             } else if let Some((ref msg, is_err)) = self.feedback {
                 let color = if is_err {
                     Color32::from_rgb(0xF8, 0x71, 0x71)
@@ -1120,17 +1429,18 @@ impl SettingsApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_save = self.validation_errors.is_empty();
+                let needs_save = self.is_dirty() || self.external_config_changed;
 
                 if ui
                     .add_enabled(can_save, egui::Button::new("Save & Close"))
                     .clicked()
-                    && (!self.is_dirty() || self.save())
+                    && (!needs_save || self.save())
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
                 if ui
-                    .add_enabled(can_save && self.is_dirty(), egui::Button::new("Save"))
+                    .add_enabled(can_save && needs_save, egui::Button::new("Save"))
                     .clicked()
                 {
                     self.save();
@@ -1142,11 +1452,154 @@ impl SettingsApp {
             });
         });
     }
+
+    fn render_config_error_screen(&mut self, ui: &mut egui::Ui) {
+        let Some(error_text) = self.config_load_error.clone() else {
+            return;
+        };
+
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+
+            egui::Frame::group(ui.style())
+                .fill(Color32::from_rgba_unmultiplied(0xDC, 0x26, 0x26, 20))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0xEF, 0x44, 0x44)))
+                .rounding(8.0_f32)
+                .inner_margin(egui::Margin::same(22.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(640.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Configuration File Error")
+                                .size(20.0)
+                                .strong()
+                                .color(Color32::from_rgb(0xF8, 0x71, 0x71)),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            "Steam Status Scheduler could not parse config.toml. Fix the file in your editor or reset it to the default schedule.",
+                        );
+                        ui.add_space(12.0);
+
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(0x11, 0x13, 0x18))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2D, 0x33, 0x3F)))
+                            .rounding(4.0_f32)
+                            .inner_margin(egui::Margin::same(10.0))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("config_error_details")
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&error_text)
+                                                    .monospace()
+                                                    .color(Color32::from_rgb(0xFD, 0xBA, 0x74)),
+                                            )
+                                                .wrap(),
+                                        );
+                                    });
+                            });
+
+                        ui.add_space(16.0);
+
+                        ui.horizontal(|ui| {
+                            let open_btn = egui::Button::new(
+                                RichText::new("Open Configuration File").strong(),
+                            )
+                                .min_size(Vec2::new(170.0, 30.0));
+                            if ui
+                                .add(open_btn)
+                                .on_hover_text("Open config.toml to fix syntax errors manually")
+                                .clicked()
+                            {
+                                let cfg_path = self.paths.config_file();
+                                if let Err(err) = open_file_in_editor(&cfg_path) {
+                                    self.feedback = Some((
+                                        format!("Could not open config.toml: {err}"),
+                                        true,
+                                    ));
+                                }
+                            }
+
+                            ui.add_space(8.0);
+
+                            let reset_btn = egui::Button::new(
+                                RichText::new("Reset Configuration")
+                                    .color(Color32::from_rgb(0xFC, 0xA5, 0xA5))
+                                    .strong(),
+                            )
+                                .fill(Color32::from_rgb(0x45, 0x1A, 0x1A))
+                                .min_size(Vec2::new(150.0, 30.0));
+                            if ui
+                                .add(reset_btn)
+                                .on_hover_text(
+                                    "Back up the broken file to config.toml.bak and restore default rules",
+                                )
+                                .clicked()
+                            {
+                                self.reset_config_to_default();
+                            }
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let reload_btn = egui::Button::new("Reload")
+                                        .min_size(Vec2::new(72.0, 30.0));
+                                    if ui
+                                        .add(reload_btn)
+                                        .on_hover_text("Re-read config.toml now")
+                                        .clicked()
+                                    {
+                                        self.try_reload_config_from_disk(true);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(
+                                "Tip: saving a valid fix in your editor will automatically reload this window.",
+                            )
+                                .small()
+                                .weak(),
+                        );
+                    });
+                });
+        });
+    }
+
+    fn render_error_footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            if let Some((ref msg, is_err)) = self.feedback {
+                let color = if is_err {
+                    Color32::from_rgb(0xF8, 0x71, 0x71)
+                } else {
+                    Color32::from_rgb(0x4A, 0xDE, 0x80)
+                };
+                ui.label(RichText::new(msg).color(color));
+            } else {
+                ui.label(
+                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .small()
+                        .weak(),
+                );
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
 }
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_secs(2));
+        ctx.request_repaint_after(Duration::from_millis(500));
 
         let now = Local::now().naive_local();
         self.poll_live_status();
@@ -1170,6 +1623,35 @@ impl eframe::App for SettingsApp {
             .show(ctx, |ui| {
                 self.render_header(ui, now);
             });
+
+        if self.config_load_error.is_some() {
+            egui::TopBottomPanel::bottom("footer")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::none()
+                        .fill(footer_fill)
+                        .inner_margin(egui::Margin {
+                            left: 14.0,
+                            right: 14.0,
+                            top: 10.0,
+                            bottom: 10.0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    self.render_error_footer(ui, ctx);
+                });
+
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(panel_fill)
+                        .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    self.render_config_error_screen(ui);
+                });
+            return;
+        }
 
         egui::TopBottomPanel::bottom("footer")
             .show_separator_line(false)
@@ -1220,6 +1702,17 @@ impl eframe::App for SettingsApp {
         if changed {
             self.feedback = None;
             self.recompute();
+        }
+    }
+}
+
+/// Reads `config.toml` with a brief retry in case an external editor is mid-save.
+fn load_config_with_retry(paths: &AppPaths) -> Result<Option<Config>, String> {
+    match paths.load_config() {
+        Ok(cfg) => Ok(cfg),
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(60));
+            paths.load_config().map_err(|err| err.to_string())
         }
     }
 }
@@ -1566,6 +2059,7 @@ fn build_icon_data(badge: TrayBadge) -> egui::IconData {
     }
 }
 
-fn read_mtime(path: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
+fn read_file_stamp(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }

@@ -95,7 +95,7 @@ The tray icon and window badge update automatically to reflect the live state:
 | 🟠 **Amber** | `Away` |
 | 🔴 **Crimson** | `Offline` (scheduled or Steam not running) |
 | 🟣 **Violet Ring** | `Manual` (no active rule — full manual control) |
-| ⏸️ **Violet Pause** | Scheduler paused (`1h`, `2h`, until next transition, or indefinitely) |
+| ⏸️ **Violet Pause** | Scheduler paused (`1h`, `2h`, or indefinitely) or active transition skipped |
 | ❗ **Red Alert** | Configuration error (check `app.log`) |
 
 ---

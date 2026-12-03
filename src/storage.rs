@@ -11,6 +11,7 @@ use thiserror::Error;
 
 const APP_DIR_NAME: &str = "steam-status-scheduler";
 const CONFIG_FILE_NAME: &str = "config.toml";
+const CONFIG_BACKUP_FILE_NAME: &str = "config.toml.bak";
 const STATE_FILE_NAME: &str = "state.json";
 const LOG_FILE_NAME: &str = "app.log";
 
@@ -78,6 +79,10 @@ impl AppPaths {
         self.config_dir.join(CONFIG_FILE_NAME)
     }
 
+    pub fn config_backup_file(&self) -> PathBuf {
+        self.config_dir.join(CONFIG_BACKUP_FILE_NAME)
+    }
+
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join(STATE_FILE_NAME)
     }
@@ -111,6 +116,21 @@ impl AppPaths {
         let sample = Config::default_sample();
         self.save_config(&sample)?;
         Ok((sample, true))
+    }
+
+    /// Backs up an existing `config.toml` to `config.toml.bak` (best-effort) and writes
+    /// `Config::default_sample()` atomically. Returns `(sample_config, backed_up)`.
+    pub fn reset_config_to_default(&self) -> Result<(Config, bool), StorageError> {
+        let config_path = self.config_file();
+        let backed_up = if config_path.exists() {
+            fs::copy(&config_path, self.config_backup_file()).is_ok()
+        } else {
+            false
+        };
+
+        let sample = Config::default_sample();
+        self.save_config(&sample)?;
+        Ok((sample, backed_up))
     }
 
     pub fn save_config(&self, config: &Config) -> Result<(), StorageError> {
@@ -272,8 +292,28 @@ mod tests {
                     .unwrap(),
             ),
             paused_indefinitely: false,
+            skipped_occurrence: Some("2026-12-03T17:00".to_string()),
         };
         paths.save_state(&state).unwrap();
         assert_eq!(paths.load_state().unwrap(), state);
+    }
+
+    #[test]
+    fn reset_config_backs_up_broken_file_and_writes_sample() {
+        let tmp = TestDir::new("reset");
+        let paths = AppPaths::from_dirs(tmp.0.join("roaming"), tmp.0.join("local"));
+
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.config_file(), "[[rules]\nbroken = true").unwrap();
+        assert!(paths.load_config().is_err());
+
+        let (sample, backed_up) = paths.reset_config_to_default().unwrap();
+        assert!(backed_up);
+        assert_eq!(sample, Config::default_sample());
+        assert_eq!(paths.load_config().unwrap(), Some(sample));
+        assert_eq!(
+            fs::read_to_string(paths.config_backup_file()).unwrap(),
+            "[[rules]\nbroken = true"
+        );
     }
 }
